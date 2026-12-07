@@ -79,6 +79,15 @@ def _source(platform: Platform, *, chat_type: str = "dm") -> SessionSource:
     )
 
 
+def test_public_whatsapp_agent_access_is_group_scoped(monkeypatch):
+    _clear_auth_env(monkeypatch)
+    runner, adapter = _make_runner(Platform.WHATSAPP, GatewayConfig(), enforces=False)
+    adapter.allows_public_group_agent_access = lambda chat_id: chat_id == "some-chat"
+
+    assert runner._is_user_authorized(_source(Platform.WHATSAPP, chat_type="group")) is True
+    assert runner._is_user_authorized(_source(Platform.WHATSAPP, chat_type="dm")) is False
+
+
 # ---------------------------------------------------------------------------
 # Layer 1: the base-class contract and per-adapter overrides
 # ---------------------------------------------------------------------------

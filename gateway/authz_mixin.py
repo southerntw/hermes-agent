@@ -896,6 +896,12 @@ class GatewayAuthorizationMixin:
         is_group_or_forum = chat_type_norm in _GROUP_FORUM_TYPES
         if self._chat_scoped_grant(source, adapter_profile, is_group, allow_adapter_delegation):
             return True
+        # An explicitly enabled, listed WhatsApp group may use the normal agent
+        # pipeline (with restricted toolsets). Group-scoped; DMs keep their ACL.
+        if source.platform == Platform.WHATSAPP and chat_type_norm in {"group", "forum"}:
+            allow_group = getattr(self._adapter_for_source(source), "allows_public_group_agent_access", None)
+            if callable(allow_group) and allow_group(source.chat_id) is True:
+                return True
         user_id = source.user_id
         if not user_id:
             return False

@@ -7,7 +7,9 @@
 
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import sharp from 'sharp';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
@@ -20,6 +22,9 @@ import {
   extractBridgeEvent,
   inboundReadReceiptKeys,
   mediaPayloadForFile,
+  staticStickerPayload,
+  stickerPayload,
+  inferMediaType,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
 } from './bridge_helpers.js';
@@ -110,7 +115,7 @@ import {
           text: 'approved',
           contextInfo: {
             stanzaId: 'outbound-1',
-            participant: '15559998888@s.whatsapp.net',
+            participant: '15559998888:10@s.whatsapp.net',
             remoteJid: '15551234567@s.whatsapp.net',
             quotedMessage: { conversation: 'approve deploy?' },
           },
@@ -371,6 +376,145 @@ import {
   assert.equal(event.body, '[Poll: Approve deploy? Options: Approve, Deny]');
   assert.deepEqual(event.nativeMetadata.poll.options, ['Approve', 'Deny']);
   console.log('  ✓ poll creation messages get text fallback and metadata');
+}
+
+// -- explicit static stickers ---------------------------------------------
+{
+  const buffer = await sharp({ create: {
+    width: 512, height: 512, channels: 4, background: '#ffaa0080',
+  } }).webp().toBuffer();
+  const payload = await staticStickerPayload(buffer);
+  assert.deepEqual(payload, { sticker: buffer, mimetype: 'image/webp', isAnimated: false });
+  assert.equal(inferMediaType('webp'), 'image');
+  assert.equal(mediaPayloadForFile({ buffer, filePath: '/tmp/sticker.webp' }).image, buffer);
+
+  function appendChunk(input, type, data) {
+    const header = Buffer.alloc(8);
+    header.write(type);
+    header.writeUInt32LE(data.length, 4);
+    const result = Buffer.concat([input, header, data, Buffer.alloc(data.length % 2)]);
+    result.writeUInt32LE(result.length - 8, 4);
+    return result;
+  }
+  assert.equal(staticStickerPayload, stickerPayload, 'legacy helper export remains compatible');
+  const invalidAnimation = appendChunk(buffer, 'ANIM', Buffer.alloc(6));
+  await assert.rejects(stickerPayload(invalidAnimation), /animation/);
+  await assert.rejects(stickerPayload(appendChunk(buffer, 'ANMF', Buffer.alloc(16))), /animation/);
+  const animatedFlag = Buffer.from(buffer);
+  assert.equal(animatedFlag.toString('ascii', 12, 16), 'VP8X');
+  animatedFlag[20] |= 0x02;
+  await assert.rejects(stickerPayload(animatedFlag), /animation/);
+  const animated = await sharp(Buffer.concat([
+    Buffer.alloc(512 * 512 * 4, 100), Buffer.alloc(512 * 512 * 4, 200),
+  ]), { raw: { width: 512, height: 1024, channels: 4, pageHeight: 512 } })
+    .webp({ loop: 0, delay: [70, 70] }).toBuffer();
+  assert.deepEqual(await stickerPayload(animated), {
+    sticker: animated, mimetype: 'image/webp', isAnimated: true,
+  });
+  assert.equal(mediaPayloadForFile({ buffer: animated, filePath: '/tmp/animated.webp' }).image, animated);
+  const paddedAnimation = appendChunk(animated, 'JUNK', Buffer.alloc(500_000 - animated.length - 8));
+  assert.equal(paddedAnimation.length, 500_000);
+  assert.equal((await stickerPayload(paddedAnimation)).isAnimated, true);
+  await assert.rejects(stickerPayload(appendChunk(paddedAnimation, 'JUNK', Buffer.alloc(0))), /500000/);
+  // Malformed final-frame payload must fail even when earlier frames decode.
+  const frameOffsets = [];
+  for (let offset = 12; offset < animated.length;) {
+    if (animated.toString('ascii', offset, offset + 4) === 'ANMF') frameOffsets.push(offset);
+    const size = animated.readUInt32LE(offset + 4);
+    offset += 8 + size + size % 2;
+  }
+  assert.equal(frameOffsets.length, 2);
+  const lastFrame = frameOffsets.at(-1);
+  const corruptLaterFrame = Buffer.from(animated);
+  // Keep ANMF and nested codec headers intact; destroy only encoded pixels.
+  for (let offset = lastFrame + 8 + 16; offset < animated.length;) {
+    const type = animated.toString('ascii', offset, offset + 4);
+    const size = animated.readUInt32LE(offset + 4);
+    if (type === 'VP8 ' || type === 'VP8L') {
+      corruptLaterFrame.fill(0, offset + 8 + 16, offset + 8 + size);
+    }
+    offset += 8 + size + size % 2;
+  }
+  assert.equal((await sharp(corruptLaterFrame, { animated: true }).metadata()).pages, 2,
+    'metadata succeeds: rejecting this input requires decoding later frames');
+  await assert.rejects(stickerPayload(corruptLaterFrame));
+  const wrongCanvas = Buffer.from(animated);
+  wrongCanvas.writeUIntLE(255, 24, 3);
+  await assert.rejects(stickerPayload(wrongCanvas), /512x512/);
+  const badFrameBounds = Buffer.from(animated);
+  badFrameBounds.writeUIntLE(512, lastFrame + 8, 3);
+  await assert.rejects(stickerPayload(badFrameBounds), /bounds/);
+  const truncatedNested = Buffer.from(animated);
+  truncatedNested.writeUInt32LE(animated.length, lastFrame + 8 + 16 + 4);
+  await assert.rejects(stickerPayload(truncatedNested), /Truncated/);
+  const hiddenAnimation = Buffer.from(animated);
+  hiddenAnimation[20] &= ~0x02;
+  await assert.rejects(stickerPayload(hiddenAnimation), /animation/);
+  const frameSize = animated.readUInt32LE(lastFrame + 4);
+  const frameChunk = animated.subarray(lastFrame, lastFrame + 8 + frameSize + frameSize % 2);
+  const atFrameLimit = Buffer.concat([animated, ...Array(98).fill(frameChunk)]);
+  atFrameLimit.writeUInt32LE(atFrameLimit.length - 8, 4);
+  assert.equal((await stickerPayload(atFrameLimit)).isAnimated, true);
+  const tooManyFrames = Buffer.concat([atFrameLimit, frameChunk]);
+  tooManyFrames.writeUInt32LE(tooManyFrames.length - 8, 4);
+  await assert.rejects(stickerPayload(tooManyFrames), /100 frames/);
+  await assert.rejects(staticStickerPayload(Buffer.from('not a webp')), /Invalid WebP/);
+  await assert.rejects(staticStickerPayload(buffer.subarray(0, buffer.length - 1)), /Invalid WebP/);
+  const truncatedChunk = appendChunk(buffer, 'EXIF', Buffer.alloc(2));
+  truncatedChunk.writeUInt32LE(20, buffer.length + 4);
+  await assert.rejects(staticStickerPayload(truncatedChunk), /Truncated/);
+  const badCodec = Buffer.from('524946461000000057454250565038200400000000000000', 'hex');
+  await assert.rejects(staticStickerPayload(badCodec));
+  const small = await sharp({ create: {
+    width: 32, height: 32, channels: 3, background: '#ffffff',
+  } }).webp().toBuffer();
+  await assert.rejects(staticStickerPayload(small), /512x512/);
+  // Use a valid ignorable chunk to exercise the inclusive byte limit.
+  const atLimit = appendChunk(buffer, 'JUNK', Buffer.alloc(100_000 - buffer.length - 8));
+  assert.equal(atLimit.length, 100_000);
+  assert.equal((await staticStickerPayload(atLimit)).sticker, atLimit);
+  await assert.rejects(stickerPayload(appendChunk(atLimit, 'JUNK', Buffer.alloc(0))), /100000/);
+
+  // Exercise the actual route callback without starting the bridge or socket.
+  const source = readFileSync(new URL('./bridge.js', import.meta.url), 'utf8');
+  const route = source.slice(source.indexOf("app.post('/send-media'"), source.indexOf('// Send poll primitive'));
+  let handler;
+  let currentBuffer = buffer;
+  const sends = [];
+  const tracked = [];
+  runInNewContext(route, {
+    app: { post: (_url, callback) => { handler = callback; } },
+    sock: {}, connectionState: 'connected',
+    existsSync: () => true, readFileSync: () => currentBuffer,
+    inferMediaType, mediaPayloadForFile, stickerPayload,
+    addMentions: (payload) => payload,
+    sendWithTimeout: async (chatId, content) => {
+      sends.push({ chatId, content });
+      return { key: { id: 'sticker-sent' } };
+    },
+    trackSentMessageId: sent => tracked.push(sent.key.id),
+    messageStore: { remember: sent => tracked.push(sent.key.id) },
+  });
+  const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(data) { this.body = data; } };
+  await handler({ body: { chatId: 'test@s.whatsapp.net', filePath: '/tmp/sticker.webp', mediaType: 'sticker', caption: 'ignored' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.messageId, 'sticker-sent');
+  assert.equal(sends[0].content.sticker, buffer);
+  assert.equal(sends[0].content.caption, undefined);
+  assert.deepEqual(tracked, ['sticker-sent', 'sticker-sent']);
+  currentBuffer = animated;
+  await handler({ body: { chatId: 'test@s.whatsapp.net', filePath: '/tmp/sticker.webp', mediaType: 'sticker' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(sends[1].content.sticker, animated);
+  assert.equal(sends[1].content.isAnimated, true);
+  await handler({ body: { chatId: 'test@s.whatsapp.net', filePath: '/tmp/sticker.webp' } }, res);
+  assert.equal(sends[2].content.image, animated, 'ordinary animated WebP remains an image');
+  currentBuffer = corruptLaterFrame;
+  await handler({ body: { chatId: 'test@s.whatsapp.net', filePath: '/tmp/sticker.webp', mediaType: 'sticker' } }, res);
+  assert.equal(res.statusCode, 400);
+  assert.ok(res.body.error);
+  assert.equal(sends.length, 3, 'invalid sticker never sends or falls back to document');
+  console.log('  ✓ static/animated stickers validate container, all frames, bounds, decode, size and native route delivery');
 }
 
 // -- outbound media/poll helpers -----------------------------------------

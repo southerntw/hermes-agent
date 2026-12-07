@@ -221,6 +221,9 @@ class GatewayTurnProgressMixin:
             ctx.log_queue.put(f"{ts}  {tool_name}:{preview_str}".rstrip())
         if not ctx.progress_queue or not ctx._run_still_current():
             return
+        from gateway.public_group_policy import source_is_restricted
+        if source_is_restricted(self._runner, ctx.source):
+            return  # shared group: progress lines echo tool arguments (emails, paths) to every member
         if event_type == "tool.completed" and not ctx.long_tool_hint_fired[0]:
             self._progress_onboarding_hint(kwargs)
             return

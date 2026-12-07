@@ -41,6 +41,7 @@ import { createDecryptHealth, REPAIR_HINT } from './session_health.js';
 import {
   addMentions,
   buildPollPayload,
+  stickerPayload,
   createCloseBackoff,
   createReconnectScheduler,
   createVersionSelector,
@@ -1158,6 +1159,13 @@ app.post('/send-media', async (req, res) => {
         msgPayload = { audio: audioBuffer, mimetype: audioMime, ptt: audioExt === 'ogg' || audioExt === 'opus' };
         break;
       }
+      case 'sticker':
+        try {
+          msgPayload = await stickerPayload(buffer);
+        } catch (err) {
+          return res.status(400).json({ error: err.message });
+        }
+        break;
       case 'document':
       default:
         msgPayload = mediaPayloadForFile({ buffer, filePath, mediaType: 'document', caption, fileName });

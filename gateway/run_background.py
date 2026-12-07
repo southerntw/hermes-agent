@@ -78,6 +78,9 @@ class GatewayBackgroundMixin:
                 except Exception as e:
                     logger.warning("Background task vision enrichment failed: %s", e, exc_info=True)
 
+            from gateway.public_group_policy import harden_restricted_agent, source_is_restricted
+            restricted = source_is_restricted(self, source)
+
             def run_sync():
                 from gateway.session_context import declare_stateless_channel
                 # This finite /bg session has no route for a completion after its final reply.
@@ -109,7 +112,10 @@ class GatewayBackgroundMixin:
                     # Reload from disk — do not reuse the startup snapshot.
                     # See #60955.
                     fallback_model=self._refresh_fallback_model(),
+                    skip_memory=restricted,
                 )
+                if restricted:
+                    harden_restricted_agent(agent)
                 # Built outside the turn wiring, so it takes its chat's Daybreak verdicts here.
                 agent.daybreak_surface = self._daybreak_surface(source) is True
                 agent.daybreak = self._load_daybreak(source) is True

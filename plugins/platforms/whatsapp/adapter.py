@@ -684,6 +684,10 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         rr = extra.get("send_read_receipts", False)
         self._send_read_receipts = rr if isinstance(rr, bool) else str(rr or "").strip().lower() in {"1", "true", "yes", "on"}
         self._mention_patterns = self._compile_mention_patterns()
+        # Allowlisted groups that reach the agent with a restricted toolset (gateway/public_group_policy.py).
+        self._public_group_replies = extra.get("public_group_replies") is True
+        self._public_group_agent_access = extra.get("public_group_agent_access") is True
+        self._public_group_toolsets = sorted(self._coerce_allow_list(extra.get("public_group_toolsets")))
         self._message_queue: asyncio.Queue = asyncio.Queue()
         self._bridge_log_fh = self._bridge_log = self._poll_task = self._http_session = None
         self._bridge_token = ""  # loaded in connect(); the session dir may not exist yet
@@ -1242,6 +1246,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def _send_media_to_bridge(self, chat_id: str, file_path: str, media_type: str, caption: Optional[str] = None, file_name: Optional[str] = None) -> SendResult:
         if not os.path.exists(file_path):
             return SendResult(success=False, error=f"File not found: {file_path}")
+        if self.allows_public_group_agent_access(chat_id) and not self._public_group_media_allowed(file_path):
+            logger.warning("[%s] blocked non-cache media for public group %s", self.name, chat_id)
+            return SendResult(success=False, error="Media path not allowed in this group")
         jid = to_whatsapp_jid(chat_id)
         payload: dict[str, Any] = {"chatId": jid, "filePath": file_path, "mediaType": media_type}
         payload.update({k: v for k, v in (("caption", caption), ("fileName", file_name)) if v})
@@ -1253,6 +1260,74 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             mime = mimetypes.guess_type(file_path)[0] or _MEDIA_INFO.get(_MEDIA_TYPE_BY_BRIDGE_KIND.get(media_type), ("", ""))[1]
             await rich_sent_store.record_media_async(jid, result.message_id, [(file_path, mime or "application/octet-stream")])
         return result
+
+    @_needs_bridge
+    async def send_sticker(self, chat_id: str, sticker_path: str) -> SendResult:
+        """Send an explicit native 512x512 WebP sticker, static or animated.
+
+        The bridge auto-detects animation: static files allow at most 100000
+        bytes, animated files 500000 bytes and 100 frames. No automatic
+        conversion, caption, or document fallback; ordinary WebP sends remain images.
+        """
+        return await self._send_media_to_bridge(chat_id, sticker_path, "sticker")
+
+    # ------------------------------------------------------------------ public groups
+    def _public_group_ids(self) -> set[str]:
+        if not getattr(self, "_public_group_replies", False) or self._group_policy != "allowlist":
+            return set()
+        return {jid for jid in self._group_allow_from if jid.endswith("@g.us")}
+
+    def allows_public_group_agent_access(self, chat_id: str) -> bool:
+        return bool(getattr(self, "_public_group_agent_access", False) and chat_id in self._public_group_ids())
+
+    def public_group_toolsets(self, chat_id: str) -> Optional[list[str]]:
+        """Configured toolsets for a full-access public group, else None ([] = safe default)."""
+        if not self.allows_public_group_agent_access(chat_id):
+            return None
+        return list(getattr(self, "_public_group_toolsets", []))
+
+    def restricts_source(self, source) -> bool:
+        """True for runs in a public group: no owner memory, no background skill/memory review."""
+        return (str(getattr(source, "chat_type", "") or "") in {"group", "forum"}
+                and self.public_group_toolsets(str(source.chat_id or "")) is not None)
+
+    def toolsets_for_source(self, source) -> Optional[list[str]]:
+        if not self.restricts_source(source):
+            return None
+        from gateway.public_group_policy import StrictToolsets, resolve_public_group_toolsets
+        return StrictToolsets(resolve_public_group_toolsets(self.public_group_toolsets(str(source.chat_id))))
+
+    def _should_process_message(self, data: dict[str, Any], *, spoken_mention: bool = False) -> bool:
+        # Shared groups: a slash command must also address the bot, or any member could run
+        # /model, /reset, ... by typing it into the chat.
+        if (data.get("isGroup") and self.allows_public_group_agent_access(str(data.get("chatId") or ""))
+                and str(data.get("body") or "").strip().startswith("/")
+                and not (self._message_mentions_bot(data) or self._message_is_reply_to_bot(data))):
+            return False
+        return super()._should_process_message(data, spoken_mention=spoken_mention)
+
+    @staticmethod
+    def _public_group_media_allowed(file_path: str) -> bool:
+        """Shared groups may only receive generated/cached media and sticker assets.
+
+        The general MEDIA validator accepts most files under $HOME (memories,
+        session logs, state.db, secrets/), which group members must not get.
+        """
+        from gateway.platforms.base import MEDIA_DELIVERY_SAFE_ROOTS, _profile_cache_roots
+        from hermes_constants import get_hermes_home
+
+        try:
+            resolved = Path(file_path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        roots = [*MEDIA_DELIVERY_SAFE_ROOTS, *_profile_cache_roots(), get_hermes_home() / "assets" / "stickers"]
+        for root in roots:
+            try:
+                resolved.relative_to(Path(root).expanduser().resolve(strict=False))
+                return resolved.is_file()
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return False
 
     @_needs_bridge
     async def send_poll(self, chat_id: str, question: str, options: list[str], *, selectable_count: int = 1) -> SendResult:
@@ -1752,7 +1827,12 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
 def _apply_yaml_config(yaml_cfg: dict, whatsapp_cfg: dict) -> dict | None:
     """``apply_yaml_config_fn`` (#24849): config.yaml whatsapp: keys → WHATSAPP_* env (env wins; skipped under
     a multiplexed secondary profile's scope, #80099) + ``PlatformConfig.extra`` (extra-first readers)."""
-    return _apply_yaml_bridge(whatsapp_cfg, _YAML_BRIDGE)
+    extra = _apply_yaml_bridge(whatsapp_cfg, _YAML_BRIDGE) or {}
+    extra.update({k: whatsapp_cfg[k] for k in _PUBLIC_GROUP_KEYS if k in whatsapp_cfg})
+    return extra or None
+
+
+_PUBLIC_GROUP_KEYS = ("public_group_replies", "public_group_agent_access", "public_group_toolsets")
 
 
 

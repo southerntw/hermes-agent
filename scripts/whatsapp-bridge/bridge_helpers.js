@@ -927,3 +927,93 @@ export function installConsoleStamps(target = console) {
 export function writeJsonLine(payload, stream = process.stdout) {
   stream.write(`${JSON.stringify(payload)}\n`);
 }
+
+// Explicit opt-in only: ordinary WebP attachments remain images. Decode before
+// sending, rather than trusting the extension or a RIFF magic prefix alone.
+export async function stickerPayload(buffer) {
+  // Bound compressed input, frame count, total decoded pixels (~100 MiB RGBA),
+  // and decoder time. No conversion: the validated original bytes are sent.
+  const maxFrames = 100;
+  if (!Buffer.isBuffer(buffer) || buffer.length > 500_000) {
+    throw new Error('Stickers must be WebP files of at most 500000 bytes');
+  }
+  if (buffer.length < 20 || buffer.toString('ascii', 0, 4) !== 'RIFF'
+      || buffer.toString('ascii', 8, 12) !== 'WEBP'
+      || buffer.readUInt32LE(4) + 8 !== buffer.length) {
+    throw new Error('Invalid WebP sticker container');
+  }
+  function chunks(start, end, visit) {
+    for (let offset = start; offset < end;) {
+      if (offset + 8 > end) throw new Error('Truncated WebP sticker chunk');
+      const type = buffer.toString('ascii', offset, offset + 4);
+      const size = buffer.readUInt32LE(offset + 4);
+      const data = offset + 8;
+      offset = data + size + (size % 2);
+      if (offset > end) throw new Error('Truncated WebP sticker chunk');
+      visit(type, data, size);
+    }
+  }
+  let extended = false;
+  let animated = false;
+  let animationHeader = false;
+  let frames = 0;
+  let stillImages = 0;
+  chunks(12, buffer.length, (type, data, size) => {
+    if (type === 'VP8X') {
+      if (extended || data !== 20 || size !== 10) throw new Error('Invalid WebP VP8X header');
+      extended = true;
+      animated = Boolean(buffer[data] & 0x02);
+      if (buffer.readUIntLE(data + 4, 3) + 1 !== 512
+          || buffer.readUIntLE(data + 7, 3) + 1 !== 512) {
+        throw new Error('Stickers must have a 512x512 canvas');
+      }
+    } else if (type === 'ANIM') {
+      if (!animated || animationHeader || frames || size !== 6) throw new Error('Invalid WebP animation header');
+      animationHeader = true;
+    } else if (type === 'ANMF') {
+      if (!animationHeader || size < 16) throw new Error('Invalid WebP animation frame');
+      if (++frames > maxFrames) throw new Error('Animated stickers support at most 100 frames');
+      const x = buffer.readUIntLE(data, 3) * 2;
+      const y = buffer.readUIntLE(data + 3, 3) * 2;
+      const width = buffer.readUIntLE(data + 6, 3) + 1;
+      const height = buffer.readUIntLE(data + 9, 3) + 1;
+      if (x + width > 512 || y + height > 512 || (buffer[data + 15] & 0xfc)) {
+        throw new Error('Invalid WebP animation frame bounds or flags');
+      }
+      let images = 0;
+      chunks(data + 16, data + size, (nestedType) => {
+        if (nestedType === 'VP8 ' || nestedType === 'VP8L') images++;
+        else if (nestedType !== 'ALPH') throw new Error('Invalid WebP animation frame chunk');
+      });
+      if (images !== 1) throw new Error('Invalid WebP animation frame image');
+    } else if (type === 'VP8 ' || type === 'VP8L') {
+      stillImages++;
+    }
+  });
+  if (animated ? (!animationHeader || !frames || stillImages) : (frames || animationHeader || stillImages !== 1)) {
+    throw new Error('Invalid WebP sticker image/animation structure');
+  }
+  if (!animated && buffer.length > 100_000) {
+    throw new Error('Static stickers must be at most 100000 bytes');
+  }
+  // sharp is a required Baileys peer dependency; animated:true decodes ALL
+  // frames, not just the first. Metadata alone misses corrupt later frames.
+  const { default: sharp } = await import('sharp');
+  const image = sharp(buffer, {
+    animated: true, limitInputPixels: 512 * 512 * maxFrames, failOn: 'warning',
+  }).timeout({ seconds: 10 });
+  const metadata = await image.metadata();
+  const pages = metadata.pages || 1;
+  if (metadata.format !== 'webp' || pages !== (animated ? frames : 1)) {
+    throw new Error('Invalid WebP sticker frame count');
+  }
+  if (metadata.width !== 512 || (metadata.pageHeight || metadata.height) !== 512
+      || metadata.height !== 512 * pages) {
+    throw new Error('Stickers must have a 512x512 canvas');
+  }
+  await image.raw().toBuffer();
+  return { sticker: buffer, mimetype: 'image/webp', isAnimated: animated };
+}
+
+// Keep the existing exported entry point for integrations using the old name.
+export const staticStickerPayload = stickerPayload;
